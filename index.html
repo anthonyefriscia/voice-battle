@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Battle</title>
+<style>
+body{margin:0;padding:16px;font:17px system-ui,sans-serif;background:#111;color:#eee}
+input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #555;background:#222;color:#eee;box-sizing:border-box}
+input{width:100%;margin-bottom:8px}
+button{margin:4px 0;width:100%}
+#log{height:35vh;overflow:auto;border:1px solid #333;padding:8px;font-size:14px;margin-top:8px}
+a{color:#8cf}
+</style>
+</head>
+<body>
+<div id="setup">
+<input id="name" placeholder="Guest name (not a registered one)" maxlength="18">
+<button id="start">Connect</button>
+<div id="manual" hidden>
+<p>Automatic login was blocked. <a id="link" target="_blank" rel="noopener">Open this page</a>, copy all its text, and paste it here.</p>
+<input id="assert"><button id="use">Log in</button>
+</div>
+</div>
+<button id="find">Find random battle</button>
+<button id="mic">Mic: off</button>
+<div id="choices"></div>
+<div id="log" aria-live="off"></div>
+<script>
+const $=id=>document.getElementById(id);
+const id=s=>String(s).toLowerCase().replace(/[^a-z0-9]/g,'');
+let ws,challstr,user,room,side,req,micOn=false,speaking=0,rec,last='',foe='unknown',hp={},timer;
+
+function log(t){const d=document.createElement('div');d.textContent=t;$('log').prepend(d)}
+function say(t){
+  log(t);
+  speaking++;
+  if(rec)rec.abort();
+  const u=new SpeechSynthesisUtterance(t);u.rate=1.15;
+  u.onend=u.onerror=()=>{speaking=Math.max(0,speaking-1);if(!speaking)listen()};
+  speechSynthesis.speak(u);
+}
+function listen(){
+  const R=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!micOn||speaking||rec||!R)return;
+  rec=new R();rec.lang='en-US';rec.maxAlternatives=5;
+  rec.onresult=e=>command([...e.results[0]].map(a=>a.transcript));
+  rec.onerror=e=>{if(e.error==='not-allowed'){micOn=false;$('mic').textContent='Mic: blocked'}};
+  rec.onend=()=>{rec=null;setTimeout(listen,400)};
+  rec.start();
+}
+
+function connect(){
+  user=$('name').value.trim();
+  if(!id(user))return say('Enter a guest name first.');
+  ws=new WebSocket('wss://sim3.psim.us/showdown/websocket');
+  ws.onmessage=e=>receive(e.data);
+  ws.onclose=()=>say('Disconnected.');
+  say('Connecting.');
+}
+async function login(){
+  const url='https://play.pokemonshowdown.com/action.php?act=getassertion&userid='+id(user)+'&challstr='+encodeURIComponent(challstr);
+  try{
+    const r=await fetch(url);if(!r.ok)throw 0;
+    finishLogin(await r.text());
+  }catch(e){$('link').href=url;$('manual').hidden=false;say('Manual login needed. Check the screen.')}
+}
+function finishLogin(a){
+  a=a.trim();
+  if(!a||a.startsWith(';'))return say('Login refused. That name may be registered. Try another.');
+  ws.send('|/trn '+user+',0,'+a);
+}
+
+function receive(data){
+  const lines=data.split('\n');
+  let r='';
+  if(lines[0][0]==='>')r=lines.shift().slice(1);
+  for(const line of lines)handle(r,line.split('|'),line);
+}
+const who=s=>(s.startsWith(side)?'your ':'their ')+s.split(': ')[1];
+const pct=s=>{if(s.startsWith('0'))return 0;const[a,b]=s.split(' ')[0].split('/');return Math.ceil(100*a/b)};
+function handle(r,p,line){
+  const t=p[1];
+  if(t==='challstr'){challstr=p.slice(2).join('|');login()}
+  else if(t==='updateuser'&&p[3]==='1'){$('setup').hidden=true;say('Logged in. Say go find battle.')}
+  else if(t==='popup')say(p.slice(2).join(' '));
+  else if(t==='init'&&p[2]==='battle'){room=r;req=null;hp={};say('Battle found.')}
+  if(!r||r!==room)return;
+  if(t==='request'&&p[2]){
+    req=JSON.parse(line.slice('|request|'.length));side=req.side.id;
+    clearTimeout(timer);timer=setTimeout(prompt_,600);
+  }
+  else if(t==='switch'||t==='drag'){
+    const name=p[2].split(': ')[1];hp[p[2]]=pct(p[4]);
+    if(!p[2].startsWith(side))foe=name;
+    say((p[2].startsWith(side)?'You sent out ':'They sent out ')+name+', '+pct(p[4])+' percent.');
+  }
+  else if(t==='move')say(who(p[2])+' used '+p[3]+'.');
+  else if(t==='-damage'||t==='-heal'){hp[p[2]]=pct(p[3]);say(who(p[2])+', '+pct(p[3])+' percent.')}
+  else if(t==='faint')say(who(p[2])+' fainted.');
+  else if(t==='-status')say(who(p[2])+' status: '+({brn:'burn',par:'paralysis',slp:'sleep',frz:'freeze',psn:'poison',tox:'bad poison'}[p[3]]||p[3]));
+  else if(t==='-boost'||t==='-unboost')say(who(p[2])+' '+p[3]+(t==='-boost'?' up ':' down ')+p[4]);
+  else if(t==='-supereffective')say('Super effective.');
+  else if(t==='-resisted')say('Resisted.');
+  else if(t==='-immune')say('Immune.');
+  else if(t==='-miss')say('Missed.');
+  else if(t==='-crit')say('Critical hit.');
+  else if(t==='-weather'&&!line.includes('[upkeep]'))say('Weather: '+p[2]);
+  else if(t==='-sidestart')say(p[3].replace('move: ','')+' set on '+(p[2].startsWith(side)?'your side.':'their side.'));
+  else if(t==='-terastallize')say(who(p[2])+' terastallized into '+p[3]);
+  else if(t==='cant')say(who(p[2])+' could not move.');
+  else if(t==='error')say(p.slice(2).join(' '));
+  else if(t==='inactive')log(p[2]);
+  else if(t==='win'||t==='tie'){say(t==='tie'?'Tie.':p[2]+' wins.');req=null;$('choices').textContent=''}
+}
+
+const nameOf=m=>m.details.split(',')[0];
+function options(){
+  if(!req||req.wait||req.teamPreview)return[];
+  const out=[],a=req.active&&req.active[0];
+  if(!req.forceSwitch&&a)a.moves.forEach((m,i)=>{
+    if(!m.disabled&&m.pp!==0)out.push({label:m.move,cmd:'move '+(i+1),move:true});
+  });
+  if(req.forceSwitch||!(a&&a.trapped))req.side.pokemon.forEach((m,i)=>{
+    const fainted=m.condition.endsWith('fnt');
+    const reviving=req.side.pokemon[0].reviving;
+    if(!m.active&&fainted===!!reviving)out.push({label:nameOf(m),cmd:'switch '+(i+1),hp:fainted?0:pct(m.condition)});
+  });
+  return out;
+}
+function prompt_(){
+  const opts=options();$('choices').textContent='';
+  opts.forEach((o,i)=>{
+    const b=document.createElement('button');
+    b.textContent=(i+1)+'. '+(o.move?o.label:'Switch: '+o.label+' '+o.hp+'%');
+    b.onclick=()=>choose(o);$('choices').append(b);
+  });
+  if(!opts.length)return;
+  if(req.forceSwitch)return say('Choose a switch. '+opts.map(o=>o.label).join(', '));
+  const me=req.side.pokemon.find(m=>m.active);
+  last='Your '+nameOf(me)+', '+pct(me.condition)+' percent, against '+foe+'. Moves: '+opts.filter(o=>o.move).map(o=>o.label).join(', ')+'.'+(req.active[0].canTerastallize?' Tera available.':'');
+  say(last);
+}
+function choose(o,tera){
+  const t=tera&&o.move&&req.active[0].canTerastallize;
+  ws.send(room+'|/choose '+o.cmd+(t?' terastallize':'')+'|'+req.rqid);
+  $('choices').textContent='';
+  say((t?'Tera, ':'')+(o.move?o.label:'Switching to '+o.label));
+}
+
+function distance(a,b){
+  let row=[...Array(b.length+1).keys()];
+  for(let i=1;i<=a.length;i++){
+    let prev=row[0];row[0]=i;
+    for(let j=1;j<=b.length;j++){
+      const old=row[j];
+      row[j]=Math.min(row[j]+1,row[j-1]+1,prev+(a[i-1]===b[j-1]?0:1));prev=old;
+    }
+  }
+  return row[b.length];
+}
+function command(alts){
+  log('Heard: '+alts[0]);
+  const wake=/^\s*go\b[\s,.!]*/i;
+  alts=alts.filter(a=>wake.test(a)).map(a=>a.replace(wake,''));
+  if(!alts.length)return;
+  const first=alts[0].toLowerCase();
+  if(first.includes('find battle'))return find();
+  if(first.includes('repeat')||first.includes('moves'))return say(last||'Nothing yet.');
+  if(first.includes('team'))return say(req?req.side.pokemon.map(m=>nameOf(m)+' '+(m.condition.endsWith('fnt')?'fainted':pct(m.condition)+' percent')).join(', '):'No team yet.');
+  const opts=options(),nums={one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9};
+  let best,score=0.34,tera=false;
+  for(const alt of alts){
+    const words=alt.toLowerCase();
+    const isTera=/\b(tera|terra|terastallize)\b/.test(words);
+    const spoken=id(words.replace(/\b(tera|terra|terastallize|use|switch to|switch|go|number|option)\b/g,''));
+    const n=nums[spoken]||Number(spoken);
+    if(opts[n-1])return choose(opts[n-1],isTera);
+    for(const o of opts){
+      const s=distance(spoken,id(o.label))/id(o.label).length;
+      if(s<score){score=s;best=o;tera=isTera}
+    }
+  }
+  if(best)choose(best,tera);else say('Did not catch that.');
+}
+function find(){
+  if(!ws||ws.readyState!==1)return say('Not connected.');
+  ws.send('|/utm null');ws.send('|/search gen9randombattle');say('Searching.');
+}
+$('start').onclick=connect;
+$('use').onclick=()=>finishLogin($('assert').value);
+$('find').onclick=find;
+$('mic').onclick=async()=>{
+  micOn=!micOn;$('mic').textContent='Mic: '+(micOn?'on':'off');
+  if(!micOn&&rec)rec.abort();
+  try{if(micOn)await navigator.wakeLock.request('screen')}catch(e){}
+  listen();
+};
+</script>
+</body>
+</html>
